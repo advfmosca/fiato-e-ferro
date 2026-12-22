@@ -505,6 +505,7 @@ textarea.input {
 .sess-chip b { font: 700 24px/1 var(--num); color: var(--ink); }
 .sess-chip span { font-size: 12px; font-weight: 600; }
 .sess-chip:active { transform: scale(0.96); }
+.sess-chip:disabled { opacity: 0.4; }
 .sess-chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
 .sess-chip[aria-pressed="true"] b { color: var(--accent-text); }
 
