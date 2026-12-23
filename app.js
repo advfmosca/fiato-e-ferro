@@ -3,7 +3,7 @@
 (() => {
   'use strict';
 
-  const APP_VERSION = '1.6.0';
+  const APP_VERSION = '1.6.1';
   const KEY = 'fef.v1';
   const DAY_MS = 864e5;
   const CIRC = 339.292; // 2 * PI * 54, anello del timer
@@ -220,7 +220,13 @@
     return { req, done, manual, missed, cPrev, cPrevAuto, type: missed.length ? 'recover' : 'free', session: pick, lost: missed.filter((s) => s !== pick) };
   }
   // Sedute extra in pausa festiva (dal 22/12/2026): nei giorni senza seduta, mai la domenica.
-  const extraDay = (c) => c.status === 'in' && c.pause && !P.sessions[c.slot] && c.wd !== 0;
+  const freeDay = (c) => c.status === 'in' && c.pause && !P.sessions[c.slot] && c.wd !== 0;
+  // Seduta di domani scelta oggi (es. la C del giovedì fatta mercoledì): vale come quella del calendario.
+  const nextSlot = (date) => { const n = ctx(addDays(date, 1)); return freeDay(ctx(date)) && n.pause && P.sessions[n.slot] ? n.slot : null; };
+  const isEarly = (date) => { const r = DB.days[date]; return !!(r && r.forced && r.session && r.session === nextSlot(date)); };
+  // Giorno la cui seduta è già stata fatta il giorno prima: diventa riposo.
+  const movedUp = (date) => { const p = addDays(date, -1); return isEarly(p) && recDone(DB.days[p]); };
+  const extraDay = (c) => freeDay(c) || (c.status === 'in' && c.pause && movedUp(c.date));
   const isExtra = (date) => { const r = DB.days[date]; return !!(r && r.forced && P.sessions[r.session] && extraDay(ctx(date))); };
   // Come ctx, ma una seduta extra può avere le serie piene anche in pausa.
   function dayCtx(date) {
@@ -234,7 +240,7 @@
     [-1, 1].forEach((n) => {
       const d = addDays(date, n);
       const s = sessionFor(d);
-      if (s && !isMissedDay(d)) out.add(s.id);
+      if (s && !isMissedDay(d) && (n < 0 || dayStatus(DB.days[d]) === 'done')) out.add(s.id);
     });
     return out;
   }
@@ -253,7 +259,7 @@
     if (c.status !== 'in') return null;
     const r = DB.days[date];
     if (r && r.forced && P.sessions[r.session]) return { id: r.session, forced: true, c };
-    if (P.sessions[c.slot]) return { id: c.slot, c };
+    if (P.sessions[c.slot]) return movedUp(date) && !recHasData(r) && !dayStatus(r) ? null : { id: c.slot, c };
     if (c.slot === 'sat') {
       if (r && P.sessions[r.session] && recHasData(r)) return { id: r.session, recovery: true, c };
       const rv = recovery(date);
@@ -485,8 +491,9 @@
     const doneN = list.filter((e) => exDone(exLog(rec, e.id))).length;
     S.cur = { date, id: s.id, total: list.length };
     const extra = isExtra(date);
+    const early = isEarly(date);
 
-    const eyebrow = s.recovery ? `Recupero del sabato · ${sess.name}` : extra ? `Seduta extra · ${sess.name}` : s.forced ? `Scelta da te · ${sess.name}` : `${sess.day} · ${sess.name}`;
+    const eyebrow = s.recovery ? `Recupero del sabato · ${sess.name}` : early ? `Anticipata da ${WD[wday(addDays(date, 1))]} · ${sess.name}` : extra ? `Seduta extra · ${sess.name}` : s.forced ? `Scelta da te · ${sess.name}` : `${sess.day} · ${sess.name}`;
     const pills = [];
     if (sess.tag) pills.push(`<span class="pill pill-accent">${esc(sess.tag)}</span>`);
     if (c.deload) pills.push('<span class="pill pill-warn">Scarico</span>');
@@ -502,7 +509,7 @@
     </div>`;
     if (extra) {
       h += seg('extraSets', [['full', 'Serie piene'], ['cut', 'Serie ridotte']], rec.fullSets ? 'full' : 'cut', 'Serie della seduta extra');
-      if (!recHasData(rec) && !recDone(rec)) h += '<button type="button" class="btn btn-plain btn-block" data-act="unforce" style="margin-bottom:12px">Togli la seduta extra</button>';
+      if (!recHasData(rec) && !recDone(rec)) h += '<button type="button" class="btn btn-plain btn-block" data-act="unforce" style="margin-bottom:12px">Togli questa seduta</button>';
     } else if (s.forced) h += `<button type="button" class="btn btn-plain btn-block" data-act="unforce" style="margin-bottom:12px">Torna alla seduta del calendario</button>`;
     const st = dayStatus(rec);
     h += `<section class="card day-status">
@@ -549,7 +556,7 @@
     const tm = addDays(date, 1);
     const ts = sessionFor(tm);
     const full = c.slot === 'sun';
-    const sub = c.pause ? 'Pausa festiva: oggi niente palestra.' : full ? 'Domenica sempre riposo.' : c.wd === 3 ? 'Metà settimana. Recupera, domani si lavora.' : 'Oggi niente palestra.';
+    const sub = movedUp(date) ? `La ${P.sessions[c.slot].name} l'hai già fatta ${WD[wday(addDays(date, -1))]}.` : c.pause ? 'Pausa festiva: oggi niente palestra.' : full ? 'Domenica sempre riposo.' : c.wd === 3 ? 'Metà settimana. Recupera, domani si lavora.' : 'Oggi niente palestra.';
     let h = `<div class="session-head">
       <p class="eyebrow">${esc(cap(WD[c.wd]))}</p>
       <h1 class="h1">${full ? 'Riposo completo' : 'Riposo'}</h1>
@@ -566,11 +573,12 @@
 
   function extraCard(date) {
     const no = extraBlocked(date);
+    const nx = nextSlot(date);
     const chips = Object.keys(P.sessions).map((s) => `<button type="button" class="sess-chip" data-act="extra" data-s="${s}" data-date="${date}" aria-label="Aggiungi la ${esc(P.sessions[s].name)}: ${esc(low(P.sessions[s].title))}"${no.has(s) ? ' disabled' : ''}><b>${s}</b><span>${esc(P.sessions[s].day.slice(0, 3))}</span></button>`).join('');
     const list = [...no].sort();
     return `<section class="card">
       <h2 class="card-title">${date === S.today ? 'Ti alleni lo stesso?' : 'Ti sei allenato lo stesso?'}</h2>
-      <p class="muted small">Scegli la scheda: la registri qui come seduta extra. La A e la C del calendario restano al loro posto.</p>
+      <p class="muted small">${nx && !no.has(nx) ? `Scegli la scheda e la registri qui. La ${nx} vale come quella di ${WD[wday(addDays(date, 1))]}, che diventa riposo. Le altre sono sedute extra.` : 'Scegli la scheda: la registri qui come seduta extra. Le sedute del calendario restano al loro posto.'}</p>
       <div class="sess-chips">${chips}</div>
       ${list.length ? `<p class="muted small" style="margin:10px 0 0">${list.length > 1 ? `${esc(list.join(' e '))} non si possono scegliere` : `La ${esc(list[0])} non si può scegliere`}: mai la stessa scheda due giorni di fila.</p>` : ''}
     </section>`;
@@ -648,7 +656,7 @@
     const next = ts ? `Domani: ${P.sessions[ts.id].name}${ts.recovery ? ' (recupero)' : ''}.` : 'Domani niente palestra.';
     return `<section class="card">
       <h2 class="card-title">Stasera a cena</h2>
-      <p>${esc(P.food.dinner[wd])}</p>
+      <p>${esc(movedUp(tm) ? P.food.dinner[wd].replace(/: domani[^.]*\./, '.') : P.food.dinner[wd])}</p>
       <p class="muted small">${esc(next)} ${esc(P.food.dinnerNote)}</p>
       <p class="muted small" style="margin-top:8px">Integratori: ${esc(day)} in giornata; la sera ${esc(eve)}, lontano dal caffè.</p>
     </section>`;
@@ -709,7 +717,7 @@
     const tc = ctx(S.today);
     const todays = tc.status === 'in' ? sessionFor(S.today) : null;
     if (extraDay(tc)) {
-      if (!todays && !extraBlocked(S.today).has(id)) h += `<button type="button" class="btn btn-soft btn-block" data-act="extra" data-s="${id}" data-date="${S.today}" style="margin:4px 0 8px">Aggiungila oggi come seduta extra</button>`;
+      if (!todays && !extraBlocked(S.today).has(id)) h += `<button type="button" class="btn btn-soft btn-block" data-act="extra" data-s="${id}" data-date="${S.today}" style="margin:4px 0 8px">${id === nextSlot(S.today) ? 'Anticipala a oggi' : 'Aggiungila oggi come seduta extra'}</button>`;
     } else if (tc.status === 'in' && tc.wd !== 0 && tc.required.includes(id) && (!todays || todays.id !== id)) {
       h += `<button type="button" class="btn btn-soft btn-block" data-act="force" data-s="${id}" style="margin:4px 0 8px">Falla oggi al posto del calendario</button>
         <p class="footer-note" style="margin-top:4px">Ricorda: si recupera il sabato la seduta che manca, mai due sedute in un giorno, mai due giorni di gambe di fila.</p>`;
@@ -845,6 +853,7 @@
     if (st === 'done') return false;
     if (st === 'skipped') return true;
     if (DB.days[d] && DB.days[d].forced) return false;
+    if (movedUp(d)) return false;
     return dnum(d) < dnum(S.today);
   }
   function recoveredOn(d, sid) {
@@ -864,7 +873,7 @@
       if (dayStatus(r) === 'done') {
         const sid = loggedSession(d);
         if (!sid) continue;
-        if (P.sessions[c.slot] && !(r && r.forced)) out.done++; else out.extra++;
+        if ((P.sessions[c.slot] && !(r && r.forced)) || isEarly(d)) out.done++; else out.extra++;
         if (sid) {
           exercisesFor(sid, (r && r.variant) || 'full').forEach((e) => {
             out.seen[e.name] = (out.seen[e.name] || 0) + 1;
@@ -1055,7 +1064,7 @@
     });
     return {
       v: 1, kind: 'session', date, week: c.pause ? null : c.week, block: c.block, deload: !!c.deload, pause: !!c.pause,
-      extra: isExtra(date) || undefined,
+      extra: (isExtra(date) && !isEarly(date)) || undefined, early: isEarly(date) || undefined,
       session: sid, variant, status: dayStatus(r) || 'aperta', shoulder: (r && r.shoulder) || null, note: (r && r.note) || '', ex,
     };
   }
@@ -1068,7 +1077,7 @@
     const L = [];
     L.push(`Fiato e Ferro · ${P.cycle.name} · seduta`);
     L.push(`${cap(WD[wday(date)])} ${fmtDM(date)}/${parse(date).getFullYear()} · ${weekLabel(c)}`);
-    L.push(`${sess.name}, ${low(sess.title)} · ${vName}${d.extra ? ` · seduta extra, serie ${c.sets ? 'ridotte' : 'piene'}` : ''}`);
+    L.push(`${sess.name}, ${low(sess.title)} · ${vName}${d.extra || d.early ? ` · ${d.early ? `anticipata da ${WD[wday(addDays(date, 1))]}` : 'seduta extra'}, serie ${c.sets ? 'ridotte' : 'piene'}` : ''}`);
     L.push(`Stato: ${d.status === 'done' ? 'fatta' : d.status === 'skipped' ? 'saltata' : 'non segnata'} · ${doneN} di ${d.ex.length} esercizi fatti`);
     if (sess.push) L.push(`Spalla sinistra: ${d.shoulder === 'ok' ? 'silenziosa' : d.shoulder === 'talked' ? 'ha parlato' : 'non indicata'}`);
     L.push('');
@@ -1363,7 +1372,7 @@
         r.session = t.dataset.s; r.forced = true; r.fullSets = true; r.skipped = false;
         save();
         S.tab = 'oggi'; setDate(d);
-        toast(`Seduta extra: ${P.sessions[r.session].name}.`);
+        toast(`${isEarly(d) ? 'Anticipata' : 'Seduta extra'}: ${P.sessions[r.session].name}.`);
         break;
       }
       case 'unforce': {
